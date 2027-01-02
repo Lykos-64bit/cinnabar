@@ -307,7 +307,8 @@ pub(crate) fn draw_pipeline(
 
 /// Opaque terrain whose program has no side effects a second rasterization could repeat.
 fn prepass_eligible(kind: DrawKind, inputs: &DrawPipelineInputs<'_>) -> bool {
-    matches!(kind, DrawKind::TerrainSolid | DrawKind::TerrainCutout)
+        !cfg!(target_os = "android")
+        && matches!(kind, DrawKind::TerrainSolid | DrawKind::TerrainCutout)
         && !inputs.emulated
         && !super::pipelines::stores(inputs.reflection)
 }
