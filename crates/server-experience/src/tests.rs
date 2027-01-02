@@ -13,7 +13,6 @@ fn offer(key: &Ed25519KeyPair) -> manifest::Offer {
         audience: "example.org:19132".into(),
         server_key: crypto::hex(key.public_key().as_ref()),
         revision: 3,
-        expires_unix: 2000,
         scope: manifest::Scope {
             permissions: BTreeSet::new(),
             origins: BTreeSet::from(["https://example.org".into()]),
@@ -34,7 +33,7 @@ fn offer(key: &Ed25519KeyPair) -> manifest::Offer {
 }
 
 #[test]
-fn signed_offer_checks_audience_expiry_key_and_canonical_bytes() {
+fn signed_offer_checks_audience_key_and_canonical_bytes() {
     let key = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
     let value = offer(&key);
     let marker = negotiation::Marker {
@@ -42,10 +41,9 @@ fn signed_offer_checks_audience_expiry_key_and_canonical_bytes() {
         offer: crypto::sign(&value, crypto::OFFER_DOMAIN, &key).unwrap(),
     };
     let bytes = serde_json::to_vec(&marker).unwrap();
-    let verified = negotiation::VerifiedOffer::read(&bytes, &value.audience, 1000).unwrap();
+    let verified = negotiation::VerifiedOffer::read(&bytes, &value.audience).unwrap();
     assert_eq!(verified.offer, value);
-    assert!(negotiation::VerifiedOffer::read(&bytes, "elsewhere:19132", 1000).is_err());
-    assert!(negotiation::VerifiedOffer::read(&bytes, &value.audience, value.expires_unix).is_err());
+    assert!(negotiation::VerifiedOffer::read(&bytes, "elsewhere:19132").is_err());
     assert!(
         marker
             .offer
@@ -68,6 +66,54 @@ fn signed_offer_checks_audience_expiry_key_and_canonical_bytes() {
     );
 }
 
+/// A released client tells the server what it can run; with nothing, the server would never start
+/// the mod.
+#[test]
+fn an_approved_offer_announces_what_the_client_can_run() {
+    let key = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+    let value = offer(&key);
+    let verified = negotiation::VerifiedOffer {
+        digest: crypto::digest(&serde_json::to_vec(&value).unwrap()),
+        offer: value,
+    };
+    let pending = negotiation::Pending::approve(verified, 0, 0).unwrap();
+    assert_eq!(
+        pending.hello().capabilities,
+        manifest::implemented_permissions()
+    );
+}
+
+/// A server can run for months on the offer it signed at startup, so neither the offer nor its
+/// grant ends while the connection lives.
+#[test]
+fn offers_and_grants_never_expire() {
+    let key = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+    let value = offer(&key);
+    let verified = negotiation::VerifiedOffer {
+        digest: crypto::digest(&serde_json::to_vec(&value).unwrap()),
+        offer: value,
+    };
+    let pending = negotiation::Pending::approve(verified.clone(), 0, 0).unwrap();
+    let accept = negotiation::Accept {
+        hello: pending.hello().clone(),
+        server_challenge: crypto::hex(&[2; 32]),
+        session: crypto::hex(&[3; 32]),
+        audience: verified.offer.audience.clone(),
+        offer_digest: verified.digest.clone(),
+        revision: verified.offer.revision,
+        wire: None,
+    };
+    let document = crypto::sign(&accept, crypto::ACCEPT_DOMAIN, &key).unwrap();
+    let grant = pending.accept(&document, 1).unwrap();
+    let mut session = session::Session::default();
+    session.state = session::State::Offered(verified);
+    session.tick(u64::MAX);
+    assert!(matches!(session.state, session::State::Offered(_)));
+    session.state = session::State::Granted(grant);
+    session.tick(u64::MAX);
+    assert!(matches!(session.state, session::State::Granted(_)));
+}
+
 #[test]
 fn accept_is_bound_to_the_fresh_connection_and_exact_offer() {
     let key = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
@@ -84,13 +130,12 @@ fn accept_is_bound_to_the_fresh_connection_and_exact_offer() {
         audience: verified.offer.audience.clone(),
         offer_digest: verified.digest.clone(),
         revision: verified.offer.revision,
-        expires_unix: 1500,
         wire: None,
     };
     let document = crypto::sign(&accept, crypto::ACCEPT_DOMAIN, &key).unwrap();
-    assert!(pending.accept(&document, 1000, 1).is_ok());
+    assert!(pending.accept(&document, 1).is_ok());
     let second = negotiation::Pending::approve(verified, 0, 0).unwrap();
-    assert!(second.accept(&document, 1000, 1).is_err());
+    assert!(second.accept(&document, 1).is_err());
 }
 
 #[test]
@@ -138,6 +183,25 @@ fn cache_revalidates_corruption_and_never_uses_a_url_as_a_path() {
     assert!(cache.read(&hash).unwrap().is_none());
     assert!(cache.read("../../token").is_err());
     assert!(cache.publish(&hash, b"modified").is_err());
+}
+
+/// The loading screen's bar fills for a bundle that an earlier join already stored.
+#[test]
+fn a_cached_bundle_counts_as_received() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = cache::BundleCache::open(root.path()).unwrap();
+    cache
+        .publish(&crypto::digest(b"bundle"), b"bundle")
+        .unwrap();
+    drop(cache);
+    let key = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+    let verified = negotiation::VerifiedOffer {
+        digest: String::new(),
+        offer: offer(&key),
+    };
+    let download = download::Download::start(verified, root.path().into()).unwrap();
+    test_time::eventually("the worker answers", || download.poll().is_some());
+    assert_eq!(download.received(), 6);
 }
 
 #[test]
@@ -229,9 +293,10 @@ fn remembered_scope_requires_reapproval_and_updates_rollback_floor() {
     let mut session = session::Session::default();
     assert!(
         session
-            .discover(&bytes, &value.audience, &mut settings, 1000, 0)
+            .discover(&bytes, &value.audience, &mut settings, true, 0)
             .unwrap()
     );
+    session.downloaded(0).unwrap();
     assert!(session.take_outbound().is_some());
     assert_eq!(settings.pins[0].highest_revision, value.revision);
     value.revision -= 1;
@@ -245,6 +310,45 @@ fn remembered_scope_requires_reapproval_and_updates_rollback_floor() {
         settings.decision(&value).unwrap(),
         Some(trust::Decision::Never)
     );
+}
+
+/// A sandboxed mod starts like a resource pack: nothing asks, and only a remembered refusal or the
+/// download's time limit keeps it from the handshake.
+#[test]
+fn an_unasked_offer_downloads_unless_the_player_refused_its_server() {
+    let key = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+    let value = offer(&key);
+    let marker = negotiation::Marker {
+        server_key: value.server_key.clone(),
+        offer: crypto::sign(&value, crypto::OFFER_DOMAIN, &key).unwrap(),
+    };
+    let bytes = serde_json::to_vec(&marker).unwrap();
+    let mut settings = trust::Settings::default();
+    let discover = |settings: &mut trust::Settings| {
+        let mut session = session::Session::default();
+        let remembered = session
+            .discover(&bytes, &value.audience, settings, false, 5)
+            .unwrap();
+        assert!(!remembered, "nothing was answered, so nothing is saved");
+        session
+    };
+
+    let mut session = discover(&mut settings);
+    assert!(matches!(session.state, session::State::Downloading(_)));
+    assert!(session.take_outbound().is_none(), "the bundles come first");
+    session.downloaded(6).unwrap();
+    assert!(session.take_outbound().is_some());
+    assert!(settings.pins.is_empty());
+
+    let mut slow = discover(&mut settings);
+    slow.tick(5 + session::DOWNLOAD_TIMEOUT_MS);
+    assert!(matches!(slow.state, session::State::Downloading(_)));
+    slow.tick(6 + session::DOWNLOAD_TIMEOUT_MS);
+    assert!(matches!(slow.state, session::State::Disabled));
+
+    settings.remember(&value, trust::Decision::Never).unwrap();
+    let refused = discover(&mut settings);
+    assert!(matches!(refused.state, session::State::Disabled));
 }
 
 #[test]
@@ -285,7 +389,6 @@ fn typed_records_wait_for_publication_and_replay_quarantines() {
         session: crypto::hex(&[2; 32]),
         connection: crypto::hex(&[3; 32]),
         subclient: 0,
-        expires_unix: 1500,
         wire: negotiation::Wire::v1(),
     };
     let channel = wire::Channel {
@@ -389,13 +492,14 @@ fn review_session_snapshots_share_single_use_handshake_authority() {
                 &serde_json::to_vec(&marker).unwrap(),
                 &value.audience,
                 &mut settings,
-                1000,
+                true,
                 0,
             )
             .unwrap();
         session
             .choose(policy::Choice::Once, &mut settings, 0)
             .unwrap();
+        session.downloaded(0).unwrap();
         let session::Control::Hello(hello) =
             serde_json::from_slice(&session.take_outbound().unwrap()).unwrap()
         else {
@@ -408,7 +512,6 @@ fn review_session_snapshots_share_single_use_handshake_authority() {
             hello,
             server_challenge: crypto::hex(&[2; 32]),
             session: crypto::hex(&[3; 32]),
-            expires_unix: 1500,
             wire: None,
         };
         let bytes = serde_json::to_vec(&session::Control::Accept(
@@ -419,9 +522,9 @@ fn review_session_snapshots_share_single_use_handshake_authority() {
         if revoke {
             session.disable();
         } else {
-            session.receive(&bytes, 1000, 1).unwrap();
+            session.receive(&bytes, 1).unwrap();
         }
-        assert!(snapshot.receive(&bytes, 1000, 1).is_err());
+        assert!(snapshot.receive(&bytes, 1).is_err());
         assert!(matches!(snapshot.state, session::State::Disabled));
     }
 }

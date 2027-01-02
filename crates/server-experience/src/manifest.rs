@@ -30,7 +30,6 @@ pub struct Offer {
     pub audience: String,
     pub server_key: String,
     pub revision: u64,
-    pub expires_unix: u64,
     pub scope: Scope,
     pub packages: Vec<PackageOffer>,
     pub fallback: String,
@@ -140,18 +139,13 @@ impl Scope {
 
 impl Offer {
     /// Checks all pre-consent metadata without contacting an external origin.
-    pub fn validate(&self, audience: &str, now_unix: u64) -> Result<()> {
+    pub fn validate(&self, audience: &str) -> Result<()> {
         ensure!(
             self.version == WIRE_VERSION,
             "unsupported extension version"
         );
         ensure!(self.audience == audience, "wrong server audience");
         fixed_hex::<32>(&self.server_key)?;
-        ensure!(self.expires_unix > now_unix, "offer expired");
-        ensure!(
-            self.expires_unix - now_unix <= MAX_OFFER_LIFETIME_SECS,
-            "offer lifetime too long"
-        );
         ensure!(
             self.carrier == protocol::EXPERIENCE_CHANNEL,
             "unsupported carrier"
@@ -252,4 +246,14 @@ pub fn developer_permissions() -> BTreeSet<Permission> {
     let mut permissions = implemented_permissions();
     permissions.extend([Permission::Scene, Permission::Media, Permission::Items]);
     permissions
+}
+
+/// What this client tells a server it can run, and grants: the developer set only under its
+/// switch.
+pub fn client_permissions() -> BTreeSet<Permission> {
+    if std::env::var(DEVELOPER_ENV).as_deref() == Ok("1") {
+        developer_permissions()
+    } else {
+        implemented_permissions()
+    }
 }

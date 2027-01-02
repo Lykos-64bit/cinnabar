@@ -1,7 +1,8 @@
-//! Bounded process protocol. OS-restricted production launch deliberately fails closed.
+//! The process that runs a server's code, and its bounded protocol. The code is WebAssembly without
+//! WASI, so it reaches only the host functions its grant names, as a personal mod does.
 
 use crate::server::{BundleHost, DispatchResult};
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use server_experience::{
     crypto,
@@ -17,7 +18,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub mod restricted;
 mod supervisor;
 
 const MAX_STARTUP_IPC: usize =
@@ -47,7 +47,7 @@ pub const MAX_LOG_LINE_BYTES: usize = 512;
 pub const MAX_LOG_LINES_PER_SECOND: usize = 32;
 
 /// Locates the helper beside the profile-selected client executable.
-pub fn developer_executable(client: &Path) -> std::path::PathBuf {
+pub fn helper_executable(client: &Path) -> std::path::PathBuf {
     client.with_file_name(if cfg!(windows) {
         "mod-host.exe"
     } else {
@@ -64,9 +64,20 @@ pub fn media_executable(client: &Path) -> std::path::PathBuf {
     })
 }
 
-/// Checks the developer launcher before offering component execution.
-pub fn developer_runtime_available(client: &Path) -> bool {
-    let Ok(metadata) = std::fs::metadata(developer_executable(client)) else {
+/// Whether the developer switch is on, which grants server code the permissions still in
+/// development.
+pub fn developer_mode() -> bool {
+    std::env::var(DEVELOPER_ENV).as_deref() == Ok("1")
+}
+
+/// What this client lacks to run a server's code, or none. Check it before accepting any.
+pub fn server_runtime_missing(client: &Path) -> Option<String> {
+    (!helper_installed(client)).then(|| "the mod-host helper beside the client".into())
+}
+
+/// Whether the helper beside the client can be started.
+fn helper_installed(client: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(helper_executable(client)) else {
         return false;
     };
     #[cfg(unix)]
@@ -306,59 +317,9 @@ pub struct Helper {
 }
 
 impl Helper {
-    /// Returns a pending restricted helper, contained and locked down before it reads the
-    /// component (see [`restricted`]); other platforms refuse.
-    pub fn spawn_restricted(
-        executable: &Path,
-        bytes: &[u8],
-        owner: Principal,
-        capabilities: Capabilities,
-        drawing: crate::presentation::Context,
-    ) -> Result<Self> {
-        if !cfg!(target_os = "linux") {
-            bail!("restricted server helpers are unavailable on this platform");
-        }
-        drawing.check(drawing.epoch)?;
-        ensure!(bytes.len() <= MAX_COMPONENT_BYTES, "component too large");
-        let component = crypto::hex(bytes);
-        Self::spawn_pending(executable, supervisor::Launch::Restricted, move || {
-            Ok(Start {
-                protocol: HELPER_PROTOCOL,
-                owner,
-                capabilities,
-                epoch: drawing.epoch,
-                drawing,
-                component,
-                assets: Default::default(),
-            })
-        })
-    }
-
-    /// Returns a pending developer helper; its supervisor prepares and launches the process.
-    pub fn spawn_developer(
-        executable: &Path,
-        bytes: Vec<u8>,
-        owner: Principal,
-        capabilities: Capabilities,
-        drawing: crate::presentation::Context,
-    ) -> Result<Self> {
-        ensure!(
-            std::env::var(DEVELOPER_ENV).as_deref() == Ok("1"),
-            "developer helper disabled"
-        );
-        ensure!(bytes.len() <= MAX_COMPONENT_BYTES, "component too large");
-        Self::spawn_developer_with_assets(
-            executable,
-            bytes,
-            owner,
-            capabilities,
-            drawing,
-            Default::default(),
-        )
-    }
-
-    /// Transfers only verified package files to the developer helper before initialization.
-    pub fn spawn_developer_with_assets(
+    /// Checks the component, drawing context and assets, then returns a pending helper for a
+    /// server's code. Its supervisor launches the process.
+    pub fn spawn_server(
         executable: &Path,
         bytes: Vec<u8>,
         owner: Principal,
@@ -366,10 +327,6 @@ impl Helper {
         drawing: crate::presentation::Context,
         assets: std::collections::BTreeMap<String, Vec<u8>>,
     ) -> Result<Self> {
-        ensure!(
-            std::env::var(DEVELOPER_ENV).as_deref() == Ok("1"),
-            "developer helper disabled"
-        );
         drawing.check(drawing.epoch)?;
         ensure!(bytes.len() <= MAX_COMPONENT_BYTES, "component too large");
         ensure!(
@@ -380,7 +337,7 @@ impl Helper {
             assets.keys().all(|path| capabilities.assets.contains(path)),
             "unowned drawing asset"
         );
-        Self::spawn_pending(executable, supervisor::Launch::Developer, move || {
+        Self::spawn_pending(executable, move || {
             Ok(Start {
                 protocol: HELPER_PROTOCOL,
                 owner,
@@ -396,21 +353,14 @@ impl Helper {
     /// Transfers startup work to supervision and begins the deadline before returning.
     fn spawn_pending(
         executable: &Path,
-        launch: supervisor::Launch,
         prepare: impl FnOnce() -> Result<Start> + Send + 'static,
     ) -> Result<Self> {
         let pending_since = Some(Instant::now());
         let (requests, receiver) = mpsc::sync_channel(1);
         let (sender, responses) = mpsc::sync_channel(1);
         let (lines, log) = mpsc::sync_channel(4 * MAX_LOG_LINES_PER_SECOND);
-        let process = supervisor::Process::start(
-            executable.to_owned(),
-            launch,
-            prepare,
-            receiver,
-            sender,
-            lines,
-        )?;
+        let process =
+            supervisor::Process::start(executable.to_owned(), prepare, receiver, sender, lines)?;
         Ok(Self {
             process,
             requests,
@@ -495,26 +445,9 @@ impl Drop for Helper {
     }
 }
 
-/// Runs only as the private helper entry point; there are no inherited game handles.
-pub fn serve_developer() -> Result<()> {
-    ensure!(
-        std::env::var(DEVELOPER_ENV).as_deref() == Ok("1"),
-        "developer helper disabled"
-    );
-    serve()
-}
-
-/// The restricted helper entry point: checks that it runs one thread, locks the process down,
-/// then serves. A helper that cannot lock itself down exits before reading the component.
-pub fn serve_restricted() -> Result<()> {
-    restricted::ensure_single_threaded()?;
-    restricted::lock_down()?;
-    serve()
-}
-
-/// Reads the start, instantiates the component and answers dispatches until the client hangs
-/// up.
-fn serve() -> Result<()> {
+/// The private helper entry point, which inherits no game handles. Reads the start, instantiates
+/// the component and answers dispatches until the client hangs up.
+pub fn serve() -> Result<()> {
     let mut input = std::io::stdin().lock();
     let mut output = std::io::stdout().lock();
     let startup: Start = read_frame(&mut input, MAX_STARTUP_IPC)?;
@@ -733,17 +666,17 @@ mod availability_tests {
     fn developer_launch_requires_an_executable_sibling() {
         let directory = tempfile::tempdir().unwrap();
         let client = directory.path().join("cinnabar");
-        let helper = developer_executable(&client);
+        let helper = helper_executable(&client);
         assert_eq!(helper.parent(), client.parent());
-        assert!(!developer_runtime_available(&client));
+        assert!(!helper_installed(&client));
         std::fs::write(&helper, []).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o644)).unwrap();
-            assert!(!developer_runtime_available(&client));
+            assert!(!helper_installed(&client));
             std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        assert!(developer_runtime_available(&client));
+        assert!(helper_installed(&client));
     }
 }

@@ -75,7 +75,7 @@ fn system_node<M>(graph: &ScheduleGraph, system: impl IntoSystemSet<M>) -> NodeI
         .unwrap()
 }
 
-/// A verified offer whose signed expiry never passes.
+/// A verified offer.
 fn offer() -> VerifiedOffer {
     VerifiedOffer {
         offer: Offer {
@@ -83,7 +83,6 @@ fn offer() -> VerifiedOffer {
             audience: "127.0.0.1:19132".into(),
             server_key: String::new(),
             revision: 1,
-            expires_unix: u64::MAX,
             scope: Scope {
                 permissions: BTreeSet::new(),
                 origins: BTreeSet::new(),
@@ -247,13 +246,9 @@ fn running_or_disabled_experiences_never_open_the_popup() {
         connection: "connection".into(),
         subclient: 0,
         wire: server_experience::negotiation::Wire::v1(),
-        expires_unix: u64::MAX,
     };
     for state in [State::Disabled, State::Granted(grant)] {
         let mut app = join_app(state);
-        app.world_mut()
-            .resource_mut::<ExperienceService>()
-            .attempted = true;
         app.update();
         present(&mut app);
         assert!(!consent_owned(&app));
@@ -275,12 +270,14 @@ fn steady_experience_chrome_preserves_ui_change_ticks() {
         connection: "connection".into(),
         subclient: 0,
         wire: server_experience::negotiation::Wire::v1(),
-        expires_unix: u64::MAX,
     };
     let mut app = join_app(State::Granted(grant));
     app.world_mut()
-        .resource_mut::<ExperienceService>()
-        .attempted = true;
+        .resource_mut::<UiRuntimeResource>()
+        .session
+        .experiences
+        .session
+        .notice = Some("Status".into());
     let ticks = |app: &App| {
         (
             app.world()
@@ -314,8 +311,11 @@ fn steady_experience_chrome_preserves_ui_change_ticks() {
     app.update();
     assert_eq!(ticks(&app), updated);
     app.world_mut()
-        .resource_mut::<ButtonInput<KeyCode>>()
-        .press(KeyCode::F9);
+        .resource_mut::<UiRuntimeResource>()
+        .session
+        .experiences
+        .session
+        .disable();
     app.update();
     let revoked = ticks(&app);
     assert_ne!(revoked.0, updated.0);
@@ -369,7 +369,7 @@ fn cached_closed_experience_modal_preserves_presentation_tick() {
 }
 
 #[test]
-fn only_an_unanswered_offer_holds_the_world_entry() {
+fn only_an_unanswered_offer_or_a_download_holds_the_world_entry() {
     let mut extension = client_ui::experience_session::ExperienceSession::default();
     assert!(!extension.holds_world_entry());
     extension.marker = Some(std::sync::Arc::from(&b"{}"[..]));
@@ -386,6 +386,8 @@ fn only_an_unanswered_offer_holds_the_world_entry() {
         .session
         .choose(Choice::Once, &mut Settings::default(), 0)
         .unwrap();
+    assert!(extension.downloading().is_some() && extension.holds_world_entry());
+    extension.session.downloaded(0).unwrap();
     assert!(matches!(extension.session.state, State::Awaiting(_)));
     // Dragonfly reads the hello only after the client initializes, so the handshake must not wait.
     assert!(!extension.holds_world_entry());
@@ -488,7 +490,6 @@ fn committed_dimension_transition_revokes_live_runtime_in_the_same_frame() {
         connection: "connection".into(),
         subclient: 0,
         wire: server_experience::negotiation::Wire::v1(),
-        expires_unix: u64::MAX,
     };
     let mut runtime = UiRuntime::new(1);
     runtime.session.experiences.epoch = old_epoch;
@@ -517,7 +518,6 @@ fn committed_dimension_transition_revokes_live_runtime_in_the_same_frame() {
     configure(&mut app);
     let mut service = app.world_mut().resource_mut::<ExperienceService>();
     service.generation = 1;
-    service.attempted = true;
     service.live = Some(
         super::super::live::Live::start(
             grant,
@@ -746,22 +746,31 @@ fn a_modal_hotbar_key_over_an_inventory_slot_sends_its_swap() {
 }
 
 #[test]
-fn changing_a_signed_bundle_set_drops_the_previous_runtime() {
-    let mut app = join_app(State::Disabled);
-    let mut grant = Grant {
-        offer: offer(),
-        session: "session".into(),
-        connection: "connection".into(),
-        subclient: 0,
-        wire: server_experience::negotiation::Wire::v1(),
-        expires_unix: u64::MAX,
-    };
+fn a_new_offers_download_drops_the_previous_runtime() {
+    let mut app = join_app(State::Downloading(offer()));
+    let cache = tempfile::tempdir().unwrap();
+    app.world_mut()
+        .resource_mut::<UiRuntimeResource>()
+        .session
+        .experiences
+        .epoch = 1;
+    app.world_mut()
+        .resource_mut::<UiRuntimeResource>()
+        .session
+        .experiences
+        .downloaded = 9;
     let mut service = app.world_mut().resource_mut::<ExperienceService>();
-    assert!(!service.select_deployment(&grant));
-    service.attempted = true;
+    service.cache_root = cache.path().into();
+    service.bundles = Some(Vec::new());
     service.live = Some(
         super::super::live::Live::start(
-            grant.clone(),
+            Grant {
+                offer: offer(),
+                session: "session".into(),
+                connection: "connection".into(),
+                subclient: 0,
+                wire: server_experience::negotiation::Wire::v1(),
+            },
             Vec::new(),
             &mod_host::presentation::Context {
                 connection: 1,
@@ -774,12 +783,16 @@ fn changing_a_signed_bundle_set_drops_the_previous_runtime() {
         )
         .unwrap(),
     );
-    assert!(!service.select_deployment(&grant));
-    assert!(service.live.is_some());
-    grant.offer.digest = "another-signed-bundle-set".into();
-    assert!(service.select_deployment(&grant));
-    assert!(service.live.is_none());
-    assert!(!service.attempted);
+    app.update();
+    let service = app.world().resource::<ExperienceService>();
+    assert!(service.download.is_some());
+    assert!(service.live.is_none() && service.bundles.is_none());
+    let extension = &app
+        .world()
+        .resource::<UiRuntimeResource>()
+        .session
+        .experiences;
+    assert_eq!(extension.downloading(), Some((0, 0)), "the bar starts over");
 }
 
 /// Guest code must stop with its session, not when the release thread frees the ended value.
@@ -791,17 +804,14 @@ fn the_next_session_stops_the_runtime_in_place_and_keeps_only_settings() {
         connection: "connection".into(),
         subclient: 0,
         wire: server_experience::negotiation::Wire::v1(),
-        expires_unix: u64::MAX,
     };
     let cache = tempfile::tempdir().unwrap();
     let mut service = ExperienceService::new("trust.json".into(), cache.path().into());
     service.settings = Some(Settings::default());
     service.generation = 7;
-    service.select_deployment(&grant);
-    service.attempted = true;
-    service.download = Some(
-        server_experience::download::Download::start(grant.clone(), cache.path().into()).unwrap(),
-    );
+    service.bundles = Some(Vec::new());
+    service.download =
+        Some(server_experience::download::Download::start(offer(), cache.path().into()).unwrap());
     service.live = Some(
         super::super::live::Live::start(
             grant,
@@ -823,7 +833,7 @@ fn the_next_session_stops_the_runtime_in_place_and_keeps_only_settings() {
     ));
 
     let next = service.next_session();
-    assert!(service.live.is_none() && service.download.is_none());
+    assert!(service.live.is_none() && service.download.is_none() && service.bundles.is_none());
     assert!(next.live.is_none() && next.download.is_none());
     assert_eq!(next.settings_path, PathBuf::from("trust.json"));
     assert_eq!(next.cache_root, cache.path());
@@ -832,7 +842,7 @@ fn the_next_session_stops_the_runtime_in_place_and_keeps_only_settings() {
         next.generation, 7,
         "drive must still see the session change"
     );
-    assert!(next.deployment.is_none() && !next.attempted);
+    assert!(next.bundles.is_none());
     assert!(next.hotbar.is_none());
 }
 
@@ -857,4 +867,79 @@ fn a_session_end_takes_down_the_ended_offers_prompt() {
     app.update();
     assert_eq!(app.world().resource::<ExperienceService>().generation, 2);
     assert!(!surfaces(&app) && !consent_owned(&app));
+}
+
+/// A client without a way to run the mod must not hold the join behind a question about it.
+#[test]
+fn an_offer_this_client_cannot_run_is_never_asked_about() {
+    let client = std::env::current_exe().unwrap();
+    assert!(
+        mod_host::helper::server_runtime_missing(&client).is_some(),
+        "no helper is installed beside the test"
+    );
+    let mut app = join_app(State::Inert);
+    let mut runtime = app.world_mut().resource_mut::<UiRuntimeResource>();
+    let extension = &mut runtime.session.experiences;
+    extension.select_destination("127.0.0.1:19132");
+    let marker = include_bytes!("../../../../tools/localserver/cinnabarext/testdata/marker.json");
+    assert!(
+        VerifiedOffer::read(marker, "127.0.0.1:19132").is_ok(),
+        "the offer itself is one a client would take"
+    );
+    extension.marker = Some(std::sync::Arc::from(&marker[..]));
+    app.update();
+
+    let extension = &app
+        .world()
+        .resource::<UiRuntimeResource>()
+        .session
+        .experiences;
+    assert!(extension.handled_marker);
+    assert!(matches!(extension.session.state, State::Disabled));
+    assert!(extension.session.notice.is_none());
+    assert!(!consent_owned(&app));
+}
+
+/// The server answers only after the client is in the world, so a slow join can't use up the time
+/// that the handshake allows.
+#[test]
+fn a_slow_join_does_not_time_out_the_handshake() {
+    let mut app = join_app(State::Downloading(offer()));
+    app.insert_resource(ClientWorld::with_stream(chunk_pipeline::WorldStream::new(
+        protocol::WorldBootstrap {
+            dimension: 0,
+            local_player_runtime_id: 1,
+            local_player_unique_id: 1,
+            player_position: [0.0; 3],
+            world_spawn_position: [0; 3],
+            air_network_id: protocol_ids::SEQUENTIAL_AIR_NETWORK_ID,
+            block_network_ids_are_hashes: false,
+        },
+    )));
+    let mut runtime = app.world_mut().resource_mut::<UiRuntimeResource>();
+    let session = &mut runtime.session.experiences.session;
+    session.downloaded(0).unwrap();
+    session.take_outbound().unwrap();
+    // The clock's first update only sets its start.
+    app.world_mut()
+        .resource_mut::<Time<Real>>()
+        .update_with_duration(std::time::Duration::ZERO);
+    let mut after = |seconds: u64, joining: bool| {
+        app.world_mut()
+            .resource_mut::<ClientWorld>()
+            .session_mut()
+            .joining = joining;
+        app.world_mut()
+            .resource_mut::<Time<Real>>()
+            .update_with_duration(std::time::Duration::from_secs(seconds));
+        app.update();
+        let runtime = app.world().resource::<UiRuntimeResource>();
+        matches!(
+            runtime.session.experiences.session.state,
+            State::Awaiting(_)
+        )
+    };
+    assert!(after(40, true), "still joining");
+    assert!(after(14, false), "the server has 15 seconds from here");
+    assert!(!after(2, false));
 }

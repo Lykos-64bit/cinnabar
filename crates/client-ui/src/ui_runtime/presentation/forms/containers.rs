@@ -38,6 +38,7 @@ impl<'a> ContainerAuthority<'a> {
         let state = runtime.screen_state();
         let screen = ScreenView {
             mount_equipment: state.mount_equipment,
+            mount_chest: state.mount_chest,
             anvil_name: &state.anvil_name,
             anvil_caret: None,
             cartography_name: &state.cartography_name,
@@ -221,9 +222,9 @@ pub(super) fn screen_layout(
         InventoryScreen::Personal | InventoryScreen::Creative => ScreenLayout::Personal { book },
         InventoryScreen::Workbench => ScreenLayout::Workbench { book },
         InventoryScreen::Storage(slots) => ScreenLayout::Station(storage_kind(slots, block_entity)),
-        InventoryScreen::Window(WindowKind::Horse, _) => {
-            ScreenLayout::Station(mount_kind(runtime.screen_state().mount_equipment))
-        }
+        InventoryScreen::Window(WindowKind::Horse(equipment), _) => ScreenLayout::Station(
+            mount_kind(runtime.screen_state().mount_equipment, equipment),
+        ),
         InventoryScreen::Window(kind, _) => ScreenLayout::Station(window_kind(kind)?),
         InventoryScreen::Book => ScreenLayout::Book,
     })
@@ -282,6 +283,36 @@ pub fn beacon_pyramid_level(
     Some(4)
 }
 
+/// Refreshes mount equipment and chest limits for the currently open window.
+pub fn observe_mount_window(
+    player_runtime: &player_state::PlayerState,
+    runtime: &mut UiRuntime,
+    world: client_world::ui_read::InventoryUi<'_>,
+) -> bool {
+    let ledger = runtime.inventory_ledger(player_runtime);
+    let Some(WindowKind::Horse(rules)) = ledger.window_kind() else {
+        return false;
+    };
+    let actor_id = ledger.window_actor();
+    let actor = actor_id.and_then(|unique| world.container_actor(unique));
+    let identifier = actor.and_then(|actor| match &actor.kind {
+        protocol::ActorKind::Entity { identifier } => Some(identifier.clone()),
+        protocol::ActorKind::Player { .. } => None,
+    });
+    let equipment = actor_id.map_or(MountEquipment::Unresolved, |unique| {
+        world.actor_mount_equipment(unique)
+    });
+    let chest = actor.map(|actor| actor.mount_chest_slots(rules.slots()));
+    let screen = runtime.screen_state_mut();
+    let changed = screen.mount_identifier != identifier
+        || screen.mount_equipment != equipment
+        || screen.mount_chest != chest;
+    screen.mount_identifier = identifier;
+    screen.mount_equipment = equipment;
+    screen.mount_chest = chest;
+    changed
+}
+
 /// Returns whether the open station or mount supplied new screen state.
 pub fn observe_station_block(
     player_runtime: &player_state::PlayerState,
@@ -297,24 +328,8 @@ pub fn observe_station_block(
     else {
         return false;
     };
-    if kind == WindowKind::Horse {
-        let identifier = ledger
-            .window_actor()
-            .and_then(|unique| world.container_actor(unique))
-            .and_then(|actor| match &actor.kind {
-                protocol::ActorKind::Entity { identifier } => Some(identifier.clone()),
-                protocol::ActorKind::Player { .. } => None,
-            });
-        let equipment = ledger
-            .window_actor()
-            .map_or(MountEquipment::Unresolved, |unique| {
-                world.actor_mount_equipment(unique)
-            });
-        let screen = runtime.screen_state_mut();
-        let changed = screen.mount_identifier != identifier || screen.mount_equipment != equipment;
-        screen.mount_identifier = identifier;
-        screen.mount_equipment = equipment;
-        return changed;
+    if matches!(kind, WindowKind::Horse(_)) {
+        return observe_mount_window(player_runtime, runtime, world);
     }
     let nbt = world.block_entity_compound(position.into());
     let integer = |key: &str| nbt.as_ref().and_then(|nbt| nbt.integer(key));
@@ -477,11 +492,13 @@ impl UiPresentationRuntime {
         let id_aux = id_aux_icons(&source, &items, |id| self.item_icon(id, 0));
         // The hovered item's full tooltip (name, enchantments, lore) replaces its
         // bound name, so hovering changes no data.
-        let tooltip = runtime
+        let item_hovered = runtime
             .screen_state()
             .hover
-            .filter(|hit| hit.is_item_cell())
-            .and_then(|_| tooltip_text(&window_text.tooltip));
+            .is_some_and(|hit| hit.is_item_cell());
+        let tooltip = item_hovered
+            .then(|| tooltip_text(&window_text.tooltip))
+            .flatten();
         let preview_view = std::cell::Cell::new(None);
         let mut preview = PreviewRenderer {
             pair: self.live_pair_bounds(),
@@ -513,6 +530,7 @@ impl UiPresentationRuntime {
             pointer: runtime.inventory_pointer_gui(),
             controller: runtime.screen_state().controller.position().is_some(),
             tooltip: tooltip.as_deref(),
+            bundle: window_text.bundle.as_ref().filter(|_| item_hovered),
             clocks: &self.time.scene_clock,
             dynamic_renderer: PreviewRenderer::handles,
             id_aux: &id_aux,
@@ -671,7 +689,7 @@ impl UiPresentationRuntime {
 }
 
 /// Tooltip lines as one `#hover_text`, each coloured by its format code.
-pub(super) fn tooltip_text(
+pub(in crate::ui_runtime::presentation) fn tooltip_text(
     lines: &[crate::ui_runtime::presentation::hud_layout::TooltipLine],
 ) -> Option<String> {
     (!lines.is_empty()).then(|| {

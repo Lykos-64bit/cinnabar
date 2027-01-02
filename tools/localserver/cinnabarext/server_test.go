@@ -105,10 +105,9 @@ func markerOffer(t *testing.T, marker Marker) (Offer, string) {
 }
 
 // The signed offer names every bundle by id, publisher, digest and size at a URL of the reserved
-// delivery origin, asks for what the bundles' manifests need and expires within the client's
-// offer lifetime, with room for a client clock that runs behind.
+// delivery origin, asks for what the bundles' manifests need.
 func TestNewServerOffersItsBundles(t *testing.T) {
-	cfg, clock := testConfig(t)
+	cfg, _ := testConfig(t)
 	another := goldenBundle(t)
 	renamed("another")(&another.Manifest)
 	another.Manifest.Permissions = NewPermissions(PermissionUI)
@@ -124,7 +123,6 @@ func TestNewServerOffersItsBundles(t *testing.T) {
 	}
 	offer, _ := markerOffer(t, marker)
 	_, key, _ := testKeys(t)
-	now := uint64(clock.Now().Unix())
 	switch {
 	case offer.ServerKey != PublicKey(key):
 		t.Errorf("server key %s", offer.ServerKey)
@@ -132,8 +130,6 @@ func TestNewServerOffersItsBundles(t *testing.T) {
 		t.Errorf("version %d, carrier %q", offer.Version, offer.Carrier)
 	case offer.Audience != cfg.Audience || offer.Revision != cfg.Revision:
 		t.Errorf("audience %q, revision %d", offer.Audience, offer.Revision)
-	case offer.ExpiresUnix <= now || offer.ExpiresUnix-now >= MaxOfferLifetimeSecs:
-		t.Errorf("expires %d at %d: not within the client's offer lifetime", offer.ExpiresUnix, now)
 	case offer.Fallback == "" || len(offer.Fallback) > MaxFallbackBytes:
 		t.Errorf("fallback %q", offer.Fallback)
 	}
@@ -170,6 +166,53 @@ func TestNewServerOffersMediaOriginsAndSurfaceMemory(t *testing.T) {
 	offer, _ := markerOffer(t, s.Marker())
 	if !slices.Equal(offer.Scope.Origins, []string{media, DeliveryOrigin}) || offer.Scope.GPUBytes != MediaGPUBytes {
 		t.Errorf("scope %+v, want origins [%s %s] and %d GPU bytes", offer.Scope, media, DeliveryOrigin, MediaGPUBytes)
+	}
+}
+
+// A delivery directory names every package by its digest, and the scope holds its origin as the
+// client writes it.
+func TestNewServerOffersTheDeliveryDirectory(t *testing.T) {
+	for _, c := range []struct{ directory, origin string }{
+		{"https://mods.example.com", "https://mods.example.com"},
+		{"https://mods.example.com:8443/a/b", "https://mods.example.com:8443"},
+		{"https://mods.example.com:8443/a/b/", "https://mods.example.com:8443"},
+		{"https://mods.example.com:443/a", "https://mods.example.com"},
+		{"https://Mods.Example.com:08443/a", "https://mods.example.com:8443"},
+	} {
+		s, _ := testServer(t, func(cfg *Config) { cfg.DeliveryURL = c.directory })
+		offer, _ := markerOffer(t, s.Marker())
+		if !slices.Equal(offer.Scope.Origins, []string{c.origin}) {
+			t.Errorf("%s: origins %v, want %s", c.directory, offer.Scope.Origins, c.origin)
+		}
+		for _, p := range offer.Packages {
+			if want := strings.TrimSuffix(c.directory, "/") + "/" + p.Digest + ".cxb"; p.URL != want {
+				t.Errorf("%s: package URL %s, want %s", c.directory, p.URL, want)
+			}
+		}
+	}
+}
+
+// Startup refuses a delivery URL the client would refuse, without repeating it: it may hold
+// credentials.
+func TestNewServerRejectsDeliveryURLs(t *testing.T) {
+	for _, c := range []struct{ directory, reason string }{
+		{"http://mods.example.com", "HTTPS directory"},
+		{"https://a:secret@mods.example.com", "HTTPS directory"},
+		{"https://mods.example.com/?key=secret", "HTTPS directory"},
+		{"https://mods.example.com/#secret", "HTTPS directory"},
+		{"https:///secret", "host name"},
+		{"https://192.168.1.2/secret", "host name"},
+		{"https://[2001:db8::1]/secret", "host name"},
+		{"https://mods.example.com:0/secret", "invalid port"},
+		{"https://mods.example.com:65536/secret", "invalid port"},
+		{"https://mods.example.com/secret" + strings.Repeat("a", MaxURLBytes), "over the client's"},
+	} {
+		cfg, _ := testConfig(t)
+		cfg.DeliveryURL = c.directory
+		_, err := New(cfg)
+		if err == nil || !strings.Contains(err.Error(), c.reason) || strings.Contains(err.Error(), "secret") {
+			t.Errorf("%.60s: error %v, want %q", c.directory, err, c.reason)
+		}
 	}
 }
 

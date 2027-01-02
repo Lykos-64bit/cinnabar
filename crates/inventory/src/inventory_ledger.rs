@@ -84,6 +84,7 @@ mod virtual_container;
 mod windows;
 
 pub use armor_equip::ArmorEquipPreview;
+pub use bundles::BundleGrid;
 use cells::{Cell, CellSurface, Cells};
 pub use crafting::{CraftGridCell, CraftSink, CraftingGrid, CreativeDestination, SpecialCraft};
 pub use distribute::{DistributeMode, DragDistribution, MAX_DISTRIBUTION_CELLS};
@@ -170,6 +171,8 @@ struct StorageWindow {
     /// Set by a local close while admitted predictions still await their
     /// responses, retaining the generation they reconcile against.
     closing: bool,
+    /// Single slots sized this window, so a later slot may still prove it larger.
+    sized_by_slots: bool,
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Error)]

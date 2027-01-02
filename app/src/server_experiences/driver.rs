@@ -15,7 +15,7 @@ use bevy::{
 use server_experience::{policy::Choice, session::State, trust::Settings};
 use session_scope::{SessionScopeExt, SessionScoped};
 
-use client_extensions::server_experiences::consent::{can_disable, chrome};
+use client_extensions::server_experiences::consent::chrome;
 use client_shell::ui_resources::{UiPresentationResource, UiRuntimeResource};
 #[cfg(test)]
 use client_ui::ui_runtime::{UiRuntime, presentation::UiPresentationRuntime};
@@ -27,9 +27,9 @@ pub(super) struct ExperienceService {
     cache_root: PathBuf,
     settings: Option<Settings>,
     generation: u64,
-    attempted: bool,
-    deployment: Option<(String, String)>,
     download: Option<server_experience::download::Download>,
+    /// An allowed mod's verified bundles, until its grant starts them.
+    bundles: Option<Vec<server_experience::bundle::VerifiedBundle>>,
     pub(super) live: Option<super::live::Live>,
     /// The session's items that client parts granted `items` read.
     items: client_ui::ui_runtime::session_data::SessionDataCache,
@@ -44,8 +44,7 @@ impl SessionScoped for ExperienceService {
     /// Stops guest code and the download here, as the ended value is freed later on another thread.
     /// The generation stays old so `drive` still sees the change and clears the consent chrome.
     fn next_session(&mut self) -> Self {
-        self.live = None;
-        self.download = None;
+        self.stop();
         Self {
             settings: self.settings.take(),
             generation: self.generation,
@@ -65,29 +64,19 @@ impl ExperienceService {
             cache_root,
             settings: None,
             generation: 0,
-            attempted: false,
-            deployment: None,
             download: None,
+            bundles: None,
             live: None,
             items: Default::default(),
             hotbar: None,
         }
     }
 
-    /// Drops every old helper and contribution before another signed deployment can run.
-    fn select_deployment(&mut self, grant: &server_experience::negotiation::Grant) -> bool {
-        let selected = (grant.session.clone(), grant.offer.digest.clone());
-        let changed = self
-            .deployment
-            .as_ref()
-            .is_some_and(|previous| previous != &selected);
-        if changed {
-            self.download = None;
-            self.live = None;
-            self.attempted = false;
-        }
-        self.deployment = Some(selected);
-        changed
+    /// Ends the download, and drops the bundles and every running client part.
+    fn stop(&mut self) {
+        self.download = None;
+        self.bundles = None;
+        self.live = None;
     }
 }
 
@@ -196,6 +185,7 @@ impl ExperienceService {
             && self.generation == runtime.session_id()
             && self.live.is_none()
             && self.download.is_none()
+            && self.bundles.is_none()
             && (idle.handled_marker || idle.marker.is_none())
             && !idle.active
             && idle.incoming.is_empty()
@@ -292,7 +282,7 @@ fn drive(
         return;
     }
     // Network writers already mark incoming negotiation and notice changes. Polling the
-    // helper and advancing the expiry clock alone must not invalidate a captured HUD.
+    // helper and advancing the handshake clock alone must not invalidate a captured HUD.
     let received = runtime.is_changed();
     let extension = &mut runtime.bypass_change_detection().session.experiences;
     let before = experience_state(extension);
@@ -314,7 +304,15 @@ fn drive(
         && let Some(marker) = extension.marker.take()
     {
         extension.handled_marker = true;
-        if let Some(audience) = &extension.audience {
+        let missing = std::env::current_exe().map_or_else(
+            |error| Some(error.to_string()),
+            |client| mod_host::helper::server_runtime_missing(&client),
+        );
+        if let Some(missing) = missing {
+            // The player can't use the mod, so don't ask; the server shows its ordinary version.
+            extension.session.disable();
+            bevy::log::info!(%missing, "this client can't run the server's mod");
+        } else if let Some(audience) = &extension.audience {
             if service.settings.is_none() {
                 service.settings = Some(Settings::load(&service.settings_path));
             }
@@ -323,23 +321,10 @@ fn drive(
                     &marker,
                     audience,
                     settings,
-                    client_ui::experience_session::unix_seconds(),
+                    mod_host::helper::developer_mode(),
                     now_ms,
                 ) {
-                    Ok(true) => {
-                        if std::env::var(server_experience::policy::DEVELOPER_ENV).as_deref()
-                            != Ok("1")
-                            || !std::env::current_exe().is_ok_and(|client| {
-                                mod_host::helper::developer_runtime_available(&client)
-                            })
-                        {
-                            extension.session.disable();
-                            extension.session.notice = Some("Cinnabar: experience helper unavailable; using server fallback. F9: dismiss".into());
-                            network.set_experience_enabled(false);
-                        } else {
-                            persist_trust(&mut service, &mut extension.session);
-                        }
-                    }
+                    Ok(true) => persist_trust(&mut service, &mut extension.session),
                     Ok(false) => {}
                     Err(error) => {
                         extension.session.disable();
@@ -349,9 +334,14 @@ fn drive(
             }
         }
     }
-    extension
+    if world
         .session
-        .tick(client_ui::experience_session::unix_seconds(), now_ms);
+        .as_ref()
+        .is_some_and(|session| session.joining)
+    {
+        extension.session.wait_for_entry(now_ms);
+    }
+    extension.session.tick(now_ms);
     let (text, wants_prompt) = chrome(&extension.session);
     let install = presentation.mod_ui().has_experience_chrome() != text.is_some()
         || presentation.mod_ui().experience_prompt_requested() != wants_prompt
@@ -403,8 +393,7 @@ fn drive(
     {
         bevy::log::warn!("server experiences stopped: {error}");
         extension.session.disable();
-        service.download = None;
-        service.live = None;
+        service.stop();
     }
     let modal_focus = focused
         && !wants_prompt
@@ -501,26 +490,23 @@ fn drive(
         buttons.clear();
         keyboard.clear();
     }
-    let choice =
-        if focused && can_disable(&extension.session.state) && keys.just_pressed(KeyCode::F9) {
-            Some(Choice::Disable)
-        } else if focused && prompt {
-            if approval_ready && keys.just_pressed(KeyCode::F6) {
-                Some(Choice::Once)
-            } else if approval_ready && keys.just_pressed(KeyCode::F7) {
-                Some(Choice::Always)
-            } else if keys.just_pressed(KeyCode::F8) {
-                Some(Choice::Never)
-            } else if keys.just_pressed(KeyCode::Escape) {
-                Some(Choice::Cancel)
-            } else if mouse.just_pressed(MouseButton::Left) {
-                cursor.and_then(|point| presentation.mod_ui().experience_choice(point))
-            } else {
-                None
-            }
+    let choice = if focused && prompt {
+        if approval_ready && keys.just_pressed(KeyCode::F6) {
+            Some(Choice::Once)
+        } else if approval_ready && keys.just_pressed(KeyCode::F7) {
+            Some(Choice::Always)
+        } else if keys.just_pressed(KeyCode::F8) {
+            Some(Choice::Never)
+        } else if keys.just_pressed(KeyCode::Escape) {
+            Some(Choice::Cancel)
+        } else if mouse.just_pressed(MouseButton::Left) {
+            cursor.and_then(|point| presentation.mod_ui().experience_choice(point))
         } else {
             None
-        };
+        }
+    } else {
+        None
+    };
     ownership.0 = wants_prompt || choice.is_some() || modal_focus;
     if let Some(choice) = choice {
         let result = service
@@ -545,7 +531,7 @@ fn drive(
     network.set_experience_enabled(
         matches!(extension.session.state, State::Awaiting(_))
             || matches!(extension.session.state, State::Granted(_))
-                && (service.download.is_some() || service.live.is_some()),
+                && (service.bundles.is_some() || service.live.is_some()),
     );
     if let Some(bytes) = extension.session.take_outbound() {
         let sent = protocol::experience_packet(bytes)
@@ -564,8 +550,7 @@ fn drive(
     ) {
         extension.session.disable();
         extension.active = false;
-        service.download = None;
-        service.live = None;
+        service.stop();
         bevy::log::warn!(%error, "server experience runtime disabled");
     }
     follow_modal(
@@ -577,7 +562,7 @@ fn drive(
         if let Some(live) = service.live.as_mut()
             && live.reject_modal(error, now_ms)
         {
-            extension.session.notice = Some(live.text());
+            extension.session.notice = live.text();
         } else {
             extension.session.disable();
         }
@@ -601,8 +586,7 @@ fn drive(
     }
     if matches!(extension.session.state, State::Disabled) {
         network.set_experience_enabled(false);
-        service.download = None;
-        service.live = None;
+        service.stop();
         extension.active = false;
     }
     if chrome_changed || before != experience_state(extension) {
@@ -658,12 +642,8 @@ fn present_media(
         .is_some_and(|settings| settings.media_muted);
     let mut scene = scene;
     if let Some(live) = &mut service.live {
-        // Consent already covers playback here; the autoplay preference awaits a settings UI.
-        live.service_media(
-            client_ui::experience_session::unix_seconds(),
-            local_us,
-            true,
-        );
+        // A running part may play its media; the autoplay preference awaits a settings UI.
+        live.service_media(local_us, true);
         let defaults = client_audio::audio::settings::AudioSettings::default();
         let settings = audio_settings.as_deref().unwrap_or(&defaults);
         live.media_mut().pump_audio(
@@ -710,53 +690,50 @@ fn advance_runtime(
     now_ms: u64,
     drawing: &super::drawing::Frame,
 ) -> anyhow::Result<()> {
-    let State::Granted(grant) = &extension.session.state else {
-        service.download = None;
-        service.live = None;
-        extension.active = false;
-        while extension.pop().is_some() {}
-        return Ok(());
-    };
-    let context = drawing.context(extension.epoch);
-    let deployment_changed = service.select_deployment(grant);
-    if !service.attempted && context.is_some() {
-        service.attempted = true;
-        if std::env::var(server_experience::policy::DEVELOPER_ENV).as_deref() != Ok("1") {
-            extension.session.notice = Some(
-                "Cinnabar: restricted runtime unavailable; using server fallback. F9: dismiss"
-                    .into(),
-            );
-            network.set_experience_enabled(false);
+    let grant = match &extension.session.state {
+        State::Downloading(offer) => {
+            let Some(download) = &service.download else {
+                let offer = offer.clone();
+                service.stop();
+                extension.active = false;
+                extension.downloaded = 0;
+                while extension.pop().is_some() {}
+                service.download = Some(server_experience::download::Download::start(
+                    offer,
+                    service.cache_root.clone(),
+                )?);
+                return Ok(());
+            };
+            extension.downloaded = download.received();
+            if let Some(result) = download.poll() {
+                service.download = None;
+                service.bundles = Some(result?);
+                extension.session.downloaded(now_ms)?;
+            }
             return Ok(());
         }
-        network.set_experience_enabled(true);
-        service.download = Some(server_experience::download::Download::start(
-            grant.clone(),
-            service.cache_root.clone(),
-        )?);
-        extension.session.notice =
-            Some("Cinnabar: downloading approved experience. F9: cancel".into());
-    }
-    if let Some(context) = &context
-        && let Some(result) = service
-            .download
-            .as_ref()
-            .and_then(|download| download.poll())
+        State::Awaiting(_) => return Ok(()),
+        State::Granted(grant) => grant,
+        _ => {
+            service.stop();
+            extension.active = false;
+            while extension.pop().is_some() {}
+            return Ok(());
+        }
+    };
+    if let Some(context) = drawing.context(extension.epoch)
+        && let Some(bundles) = service.bundles.take()
     {
-        service.download = None;
         let client = std::env::current_exe()?;
         service.live = Some(super::live::Live::start(
             grant.clone(),
-            result?,
-            context,
+            bundles,
+            &context,
             now_ms,
-            &mod_host::helper::developer_executable(&client),
+            &mod_host::helper::helper_executable(&client),
             &mod_host::helper::media_executable(&client),
         )?);
         extension.active = true;
-    }
-    if deployment_changed {
-        while extension.pop().is_some() {}
     }
     if let Some(live) = &mut service.live {
         while let Some((received_ms, bytes)) = extension.pop() {
@@ -777,7 +754,7 @@ fn advance_runtime(
                 "extension send unavailable"
             );
         }
-        extension.session.notice = Some(live.text());
+        extension.session.notice = live.text();
     }
     Ok(())
 }

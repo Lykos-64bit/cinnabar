@@ -61,7 +61,6 @@ fn fixture(count: usize) -> Live<FakeWorker> {
                 audience: String::new(),
                 server_key: String::new(),
                 revision: 1,
-                expires_unix: u64::MAX,
                 scope: scope.clone(),
                 packages,
                 fallback: String::new(),
@@ -73,7 +72,6 @@ fn fixture(count: usize) -> Live<FakeWorker> {
         connection: "connection".into(),
         subclient: 0,
         wire: server_experience::negotiation::Wire::v1(),
-        expires_unix: u64::MAX,
     };
     let mut budget = Budget::default();
     budget.begin_slice();
@@ -736,10 +734,7 @@ fn a_failed_callback_drops_its_transaction_and_frees_the_helper() {
         assert!(instance.helper.is_some(), "strike {strike}");
         assert_eq!(instance.helper.as_ref().unwrap().dispatched.len(), strike);
     }
-    assert_eq!(
-        live.text(),
-        "Cinnabar: server code running (developer helper). F9: disable"
-    );
+    assert_eq!(live.text(), None, "a healthy sandboxed mod shows no status");
 }
 
 /// `MAX_GUEST_STRIKES` failures within `GUEST_STRIKE_WINDOW_MS` stop the client part, which the
@@ -757,8 +752,8 @@ fn repeated_failures_stop_the_client_part_and_say_so() {
     let instance = &live.instances["bundle0"];
     assert!(instance.helper.is_none() && !instance.busy);
     assert_eq!(
-        live.text(),
-        "Cinnabar: bundle0 client part stopped after repeated errors. F9: disable server code"
+        live.text().as_deref(),
+        Some("Cinnabar: bundle0 client part stopped after repeated errors.")
     );
     // Its later messages are dropped, and polling goes on.
     receive(&mut live, "bundle0", MAX_GUEST_STRIKES as u64 + 1);
@@ -802,8 +797,8 @@ fn a_failed_start_stops_the_part() {
     assert!(live.ready);
     assert!(live.instances["bundle0"].helper.is_none());
     assert_eq!(
-        live.text(),
-        "Cinnabar: bundle0 client part stopped because it failed to start. F9: disable server code"
+        live.text().as_deref(),
+        Some("Cinnabar: bundle0 client part stopped because it failed to start.")
     );
 }
 
@@ -1007,7 +1002,7 @@ fn guest_media_controls_reach_the_player_and_transitions_return_to_the_guest() {
     });
     live.poll(1, 0, true, |_| true).unwrap();
     // No verified descriptor was registered, so the player is refused and reported stopped.
-    live.service_media(0, 0, true);
+    live.service_media(0, true);
     live.poll_ready(1, CALLBACK_INTERVAL_MS).unwrap();
     let helper = live.instances["bundle0"].helper.as_ref().unwrap();
     let messages: Vec<_> = helper

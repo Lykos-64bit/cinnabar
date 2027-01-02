@@ -3,7 +3,7 @@
 [[area]]
 title = "Retained mod drawing"
 built = "Validated shared geometry, the generic unlit renderer, actor root attachment, client parts, celestial anchoring and one bundle allocation ledger."
-witness = "Headless planet/star-cube rendering and F9 teardown cover the developer path."
+witness = "Headless planet/star-cube rendering and teardown cover the developer path."
 open = ["bone attachment, native output captures and hardware budgets"]
 
 [[area]]
@@ -266,10 +266,10 @@ closes_when = "Native ranges replace it."
 
 [[gap]]
 id = "mod-api-helper-sandbox"
-kind = "defect"
-paths = ["crates/mod-host/src/helper/restricted.rs"]
-summary = "The helper sandbox runs only on Linux with delegated controllers, leaves CPU unbounded without the cpu controller, leaks metadata, inotify and robust lists, awaits security review and is not called by the client."
-closes_when = "A reviewed sandbox runs on each platform."
+kind = "provisional"
+paths = ["crates/mod-host/src/helper.rs"]
+summary = "Server mods have the same containment as personal mods, WebAssembly without WASI: no OS sandbox holds a server that breaks out of Wasmtime."
+closes_when = "The maintainers accept that, or a reviewed OS sandbox runs on each platform."
 
 [[gap]]
 id = "mod-api-paired-projects"
